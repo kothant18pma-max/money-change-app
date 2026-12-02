@@ -1,16 +1,19 @@
 // worker.js
+// Customers table: id, name, phone, visits, last_visit, created_at, updated_at
 var worker_default = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const corsHeaders = {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization"
     };
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: corsHeaders });
     }
+
+    // ============ /api/users (Auth example) ============
     if (url.pathname === "/api/users") {
       const authHeader = request.headers.get("Authorization");
       const SECRET_TOKEN = "MY_SECRET_API_TOKEN_214749";
@@ -27,6 +30,99 @@ var worker_default = {
         return new Response(JSON.stringify({ error: error.message }), { status: 500, headers: corsHeaders });
       }
     }
+
+    // ============ /api/customers (D1 Customer API) ============
+    // Table: customers (id, name, phone, visits, last_visit, created_at, updated_at)
+    if (url.pathname === "/api/customers" || url.pathname.startsWith("/api/customers/")) {
+      const customerId = url.pathname.startsWith("/api/customers/")
+        ? decodeURIComponent(url.pathname.substring("/api/customers/".length))
+        : null;
+
+      // ---- GET: list all customers ----
+      if (request.method === "GET" && !customerId) {
+        try {
+          // Match exact columns: id, name, phone, visits, last_visit, created_at, updated_at
+          const result = await env.DB.prepare(
+            "SELECT id, name, phone, visits, last_visit, created_at, updated_at FROM customers ORDER BY (last_visit IS NULL), last_visit DESC, name ASC"
+          ).all();
+          return new Response(JSON.stringify({ success: true, customers: result.results || [] }), { status: 200, headers: corsHeaders });
+        } catch (error) {
+          return new Response(JSON.stringify({ success: false, error: error.message }), { status: 500, headers: corsHeaders });
+        }
+      }
+
+      // ---- POST: create or update customer ----
+      if (request.method === "POST" && !customerId) {
+        let body;
+        try { body = await request.json(); } catch {
+          return new Response(JSON.stringify({ success: false, error: "Invalid JSON body" }), { status: 400, headers: corsHeaders });
+        }
+        const name = (body.name || "").trim();
+        const phone = (body.phone || "").trim();
+        if (!name) return new Response(JSON.stringify({ success: false, error: "Name is required" }), { status: 400, headers: corsHeaders });
+
+        const now = Date.now();
+        try {
+          // Check existing (case-insensitive) — match: id, name, phone, visits, last_visit, created_at, updated_at
+          const existing = await env.DB.prepare("SELECT id, name, phone, visits, last_visit, created_at, updated_at FROM customers WHERE LOWER(name) = LOWER(?)").bind(name).first();
+
+          // Manual add: reject if already exists
+          if (existing && body.manual) {
+            return new Response(JSON.stringify({ success: false, error: "CUSTOMER ALREADY EXISTS" }), { status: 409, headers: corsHeaders });
+          }
+
+          // Update existing — match columns: phone, visits, last_visit, updated_at
+          if (existing) {
+            const newPhone = phone || existing.phone;
+            await env.DB.prepare(
+              "UPDATE customers SET phone = ?, visits = visits + 1, last_visit = ?, updated_at = ? WHERE id = ?"
+            ).bind(newPhone, now, now, existing.id).run();
+
+            return new Response(JSON.stringify({
+              success: true,
+              customer: {
+                id: existing.id, name: existing.name, phone: newPhone,
+                visits: (existing.visits || 0) + 1, last_visit: now,
+                created_at: existing.created_at, updated_at: now
+              }
+            }), { status: 200, headers: corsHeaders });
+          }
+
+          // Create new — match columns: id, name, phone, visits, last_visit, created_at, updated_at
+          const id = body.id || ("cust_" + now + Math.floor(Math.random() * 1000));
+          const visits = body.visits !== undefined ? body.visits : 1;
+          const lastVisit = body.last_visit !== undefined ? body.last_visit : (visits > 0 ? now : null);
+
+          await env.DB.prepare(
+            "INSERT INTO customers (id, name, phone, visits, last_visit, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+          ).bind(id, name, phone, visits, lastVisit, now, now).run();
+
+          return new Response(JSON.stringify({
+            success: true,
+            customer: { id, name, phone, visits, last_visit: lastVisit, created_at: now, updated_at: now }
+          }), { status: 200, headers: corsHeaders });
+        } catch (error) {
+          return new Response(JSON.stringify({ success: false, error: error.message }), { status: 500, headers: corsHeaders });
+        }
+      }
+
+      // ---- DELETE: remove one customer ----
+      if (request.method === "DELETE" && customerId) {
+        try {
+          const result = await env.DB.prepare("DELETE FROM customers WHERE id = ?").bind(customerId).run();
+          if (result.meta.changes === 0) {
+            return new Response(JSON.stringify({ success: false, error: "Customer not found" }), { status: 404, headers: corsHeaders });
+          }
+          return new Response(JSON.stringify({ success: true }), { status: 200, headers: corsHeaders });
+        } catch (error) {
+          return new Response(JSON.stringify({ success: false, error: error.message }), { status: 500, headers: corsHeaders });
+        }
+      }
+
+      return new Response(JSON.stringify({ success: false, error: "Method not allowed" }), { status: 405, headers: corsHeaders });
+    }
+
+    // ============ /api/state (App State API) ============
     if (url.pathname === "/api/state") {
       try {
         if (request.method === "GET") {
@@ -41,7 +137,7 @@ var worker_default = {
             adjustments: [],
             logs: [],
             bill_payments: [],
-            // bill_payments array အသစ်
+            customers: [],
             categories: { income: ["Commission", "Salary", "Bill Commission", "Other Income"], expense: ["Rent", "Food", "Transport", "Utility", "Other Expense"] },
             userPermissions: { canDelete: false, canAdjust: false, canLoans: false, canCapital: false, canCategories: false, canReports: true, canExport: true, canBackup: false },
             users: { admin: "0000", user: "1111" },
@@ -49,54 +145,33 @@ var worker_default = {
           };
           const settingsRes = await env.DB.prepare("SELECT key, value FROM AppSettings").all();
           if (settingsRes.results) settingsRes.results.forEach((r) => {
-            try {
-              state[r.key] = JSON.parse(r.value);
-            } catch (e) {
-            }
+            try { state[r.key] = JSON.parse(r.value); } catch (e) {}
           });
           const accsRes = await env.DB.prepare("SELECT name, balance FROM AppAccounts").all();
           if (accsRes.results && accsRes.results.length > 0) {
             state.accounts = [];
             accsRes.results.forEach((a) => {
-              if (a.name === "cash") {
-                state.balances.cash = a.balance;
-              } else {
-                state.accounts.push(a.name);
-                state.balances[a.name] = a.balance;
-              }
+              if (a.name === "cash") { state.balances.cash = a.balance; }
+              else { state.accounts.push(a.name); state.balances[a.name] = a.balance; }
             });
           }
           const txsRes = await env.DB.prepare("SELECT * FROM AppTransactions").all();
           if (txsRes.results) state.transactions = txsRes.results.map((t) => ({
-            id: t.id,
-            ts: t.ts,
-            customerName: t.customerName,
-            phone: t.phone,
-            type: t.type,
-            account: t.account,
-            amount: t.amount,
-            income: t.income || 0,
-            incomeSource: t.incomeSource || "cash"
+            id: t.id, ts: t.ts, customerName: t.customerName, phone: t.phone, type: t.type,
+            account: t.account, amount: t.amount, income: t.income || 0, incomeSource: t.incomeSource || "cash"
           }));
           try {
             const billRes = await env.DB.prepare("SELECT * FROM bill_payments").all();
             if (billRes.results && billRes.results.length > 0) {
               state.bill_payments = billRes.results.map((b) => ({
-                id: b.id,
-                created_at: b.created_at,
-                bill_type: b.bill_type,
-                bill_name: b.bill_name,
-                bill_id: b.bill_id,
-                bill_phone: b.bill_phone,
-                from_account: b.from_account,
-                service_fee_account: b.service_fee_account,
-                bill_amount: b.bill_amount,
-                service_fee: b.service_fee || 0,
-                note: b.note || ""
+                id: b.id, created_at: b.created_at, bill_type: b.bill_type, bill_name: b.bill_name,
+                bill_id: b.bill_id, bill_phone: b.bill_phone, from_account: b.from_account,
+                service_fee_account: b.service_fee_account, bill_amount: b.bill_amount,
+                service_fee: b.service_fee || 0, note: b.note || ""
               }));
             }
           } catch (billError) {
-            console.error("bill_payments table \u1019\u101B\u103E\u102D\u101E\u1031\u1038\u1015\u102B (\u101E\u102D\u102F\u1037) \u1021\u1019\u103E\u102C\u1038\u1021\u101A\u103D\u1004\u103A\u1038:", billError.message);
+            console.error("bill_payments table error:", billError.message);
           }
           const pnlRes = await env.DB.prepare("SELECT * FROM AppPnl").all();
           if (pnlRes.results) state.pnl = pnlRes.results.map((p) => ({ id: p.id, ts: p.ts, type: p.type, category: p.category, source: p.source, amount: p.amount, note: p.note }));
@@ -110,10 +185,36 @@ var worker_default = {
           if (adjRes.results) state.adjustments = adjRes.results.map((a) => ({ id: a.id, ts: a.ts, target: a.target, oldBalance: a.oldBalance, newBalance: a.newBalance, diff: a.diff, note: a.note }));
           const logsRes = await env.DB.prepare("SELECT * FROM AppLogs").all();
           if (logsRes.results) state.logs = logsRes.results.map((l) => ({ id: l.id, ts: l.ts, user: l.user, action: l.action, details: l.details }));
+
+          // Load customers from D1 — match columns: id, name, phone, visits, last_visit, created_at
+          try {
+            const custRes = await env.DB.prepare(
+              "SELECT id, name, phone, visits, last_visit, created_at FROM customers ORDER BY (last_visit IS NULL), last_visit DESC, name ASC"
+            ).all();
+            if (custRes.results && custRes.results.length > 0) {
+              state.customers = custRes.results.map((c) => ({
+                id: c.id,
+                name: c.name,
+                phone: c.phone || "",
+                visits: c.visits || 0,
+                lastVisit: c.last_visit || null,
+                createdAt: c.created_at || null
+              }));
+            } else {
+              state.customers = [];
+            }
+          } catch (custError) {
+            console.error("customers table error:", custError.message);
+            state.customers = [];
+          }
+
           return new Response(JSON.stringify(state), { status: 200, headers: corsHeaders });
         }
         if (request.method === "POST") {
           const state = await request.json();
+          // Strip customers — stored in D1 `customers` table separately
+          if (state.customers) delete state.customers;
+
           await env.DB.batch([
             env.DB.prepare("DELETE FROM AppSettings"),
             env.DB.prepare("DELETE FROM AppAccounts"),
@@ -125,14 +226,12 @@ var worker_default = {
             env.DB.prepare("DELETE FROM AppAdjustments"),
             env.DB.prepare("DELETE FROM AppLogs")
           ]);
-          try {
-            await env.DB.prepare("DELETE FROM bill_payments").run();
-          } catch (e) {
-            console.error("bill_payments \u101B\u103E\u1004\u103A\u1038\u101C\u102D\u102F\u1037\u1019\u101B\u1015\u102B (Table \u1019\u101B\u103E\u102D\u101E\u1031\u1038\u1014\u102D\u102F\u1004\u103A):", e.message);
-          }
+          try { await env.DB.prepare("DELETE FROM bill_payments").run(); } catch (e) { console.error("bill_payments delete error:", e.message); }
+
           const settingsKeys = ["categories", "userPermissions", "users", "language"];
           const sStmts = settingsKeys.map((k) => env.DB.prepare("INSERT INTO AppSettings (key, value) VALUES (?, ?)").bind(k, JSON.stringify(state[k])));
           if (sStmts.length > 0) await env.DB.batch(sStmts);
+
           if (state.accounts && state.accounts.length > 0) {
             const aStmts = state.accounts.map((name) => env.DB.prepare("INSERT INTO AppAccounts (name, balance) VALUES (?, ?)").bind(name, state.balances[name] || 0));
             aStmts.push(env.DB.prepare("INSERT INTO AppAccounts (name, balance) VALUES (?, ?)").bind("cash", state.balances.cash || 0));
@@ -140,6 +239,7 @@ var worker_default = {
           } else {
             await env.DB.prepare("INSERT INTO AppAccounts (name, balance) VALUES (?, ?)").bind("cash", state.balances.cash || 0).run();
           }
+
           if (state.transactions && state.transactions.length > 0) {
             const tStmts = state.transactions.map((t) => env.DB.prepare("INSERT INTO AppTransactions (id, ts, customerName, phone, type, account, amount, income, incomeSource) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(t.id, t.ts, t.customerName, t.phone, t.type, t.account, t.amount, t.income || 0, t.incomeSource || "cash"));
             await env.DB.batch(tStmts);
@@ -150,21 +250,12 @@ var worker_default = {
                 "INSERT INTO bill_payments (id, created_at, bill_type, bill_name, bill_id, bill_phone, from_account, service_fee_account, bill_amount, service_fee, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
               ).bind(
                 b.id || "bill_" + Date.now() + "_" + Math.random().toString(36).substr(2, 5),
-                b.created_at || Date.now(),
-                b.bill_type || "Other",
-                b.bill_name || "",
-                b.bill_id || "",
-                b.bill_phone || "",
-                b.from_account || "cash",
-                b.service_fee_account || "cash",
-                b.bill_amount || 0,
-                b.service_fee || 0,
-                b.note || ""
+                b.created_at || Date.now(), b.bill_type || "Other", b.bill_name || "", b.bill_id || "",
+                b.bill_phone || "", b.from_account || "cash", b.service_fee_account || "cash",
+                b.bill_amount || 0, b.service_fee || 0, b.note || ""
               ));
               await env.DB.batch(billStmts);
-            } catch (e) {
-              console.error("bill_payments \u1011\u1032 \u1011\u100A\u1037\u103A\u104D\u1019\u101B\u1015\u102B:", e.message);
-            }
+            } catch (e) { console.error("bill_payments insert error:", e.message); }
           }
           if (state.pnl && state.pnl.length > 0) {
             const pStmts = state.pnl.map((p) => env.DB.prepare("INSERT INTO AppPnl (id, ts, type, category, source, amount, note) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(p.id, p.ts, p.type, p.category, p.source, p.amount, p.note));
@@ -186,23 +277,6 @@ var worker_default = {
             const adjStmts = state.adjustments.map((a) => env.DB.prepare("INSERT INTO AppAdjustments (id, ts, target, oldBalance, newBalance, diff, note) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(a.id, a.ts, a.target, a.oldBalance, a.newBalance, a.diff, a.note));
             await env.DB.batch(adjStmts);
           }
-          console.log("state.Customers:", state.Customers);
-
-if (state.Customers && state.Customers.length > 0) {
-  const csStmts = state.Customers.map((cs) => {
-    const id = cs.id;
-    const name = cs.customer_name ?? cs.customerName ?? cs.name ?? null;
-    const phone = cs.phone ?? null;
-    const createdAt = cs.created_at ?? cs.createdAt ?? new Date().toISOString();
-
-    return env.DB.prepare(
-      "INSERT OR REPLACE INTO AppCustomers (id, customer_name, phone, created_at) VALUES (?, ?, ?, ?)"
-    ).bind(id, name, phone, createdAt);
-  });
-
-  const res = await env.DB.batch(csStmts);
-  console.log("DB batch result:", res);
-}
           if (state.logs && state.logs.length > 0) {
             const logStmts = state.logs.map((l) => env.DB.prepare("INSERT INTO AppLogs (id, ts, user, action, details) VALUES (?, ?, ?, ?, ?)").bind(l.id, l.ts, l.user, l.action, l.details));
             await env.DB.batch(logStmts);
@@ -213,6 +287,7 @@ if (state.Customers && state.Customers.length > 0) {
         return new Response(JSON.stringify({ error: error.message }), { status: 500, headers: corsHeaders });
       }
     }
+
     return env.ASSETS.fetch(request);
   }
 };
