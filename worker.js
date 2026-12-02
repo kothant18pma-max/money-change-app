@@ -1,4 +1,5 @@
 // worker.js
+// Customers table: id, name, phone, visits, last_visit, created_at, updated_at
 var worker_default = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -31,6 +32,7 @@ var worker_default = {
     }
 
     // ============ /api/customers (D1 Customer API) ============
+    // Table: customers (id, name, phone, visits, last_visit, created_at, updated_at)
     if (url.pathname === "/api/customers" || url.pathname.startsWith("/api/customers/")) {
       const customerId = url.pathname.startsWith("/api/customers/")
         ? decodeURIComponent(url.pathname.substring("/api/customers/".length))
@@ -39,8 +41,9 @@ var worker_default = {
       // ---- GET: list all customers ----
       if (request.method === "GET" && !customerId) {
         try {
+          // Match exact columns: id, name, phone, visits, last_visit, created_at, updated_at
           const result = await env.DB.prepare(
-            "SELECT id, name, phone, visits, last_visit, created_at, updated_at FROM customers ORDER BY last_visit DESC NULLS LAST, name ASC"
+            "SELECT id, name, phone, visits, last_visit, created_at, updated_at FROM customers ORDER BY (last_visit IS NULL), last_visit DESC, name ASC"
           ).all();
           return new Response(JSON.stringify({ success: true, customers: result.results || [] }), { status: 200, headers: corsHeaders });
         } catch (error) {
@@ -60,15 +63,15 @@ var worker_default = {
 
         const now = Date.now();
         try {
-          // Check existing (case-insensitive)
-          const existing = await env.DB.prepare("SELECT * FROM customers WHERE LOWER(name) = LOWER(?)").bind(name).first();
+          // Check existing (case-insensitive) — match: id, name, phone, visits, last_visit, created_at, updated_at
+          const existing = await env.DB.prepare("SELECT id, name, phone, visits, last_visit, created_at, updated_at FROM customers WHERE LOWER(name) = LOWER(?)").bind(name).first();
 
           // Manual add: reject if already exists
           if (existing && body.manual) {
             return new Response(JSON.stringify({ success: false, error: "CUSTOMER ALREADY EXISTS" }), { status: 409, headers: corsHeaders });
           }
 
-          // Update existing
+          // Update existing — match columns: phone, visits, last_visit, updated_at
           if (existing) {
             const newPhone = phone || existing.phone;
             await env.DB.prepare(
@@ -85,7 +88,7 @@ var worker_default = {
             }), { status: 200, headers: corsHeaders });
           }
 
-          // Create new
+          // Create new — match columns: id, name, phone, visits, last_visit, created_at, updated_at
           const id = body.id || ("cust_" + now + Math.floor(Math.random() * 1000));
           const visits = body.visits !== undefined ? body.visits : 1;
           const lastVisit = body.last_visit !== undefined ? body.last_visit : (visits > 0 ? now : null);
@@ -134,6 +137,7 @@ var worker_default = {
             adjustments: [],
             logs: [],
             bill_payments: [],
+            customers: [],
             categories: { income: ["Commission", "Salary", "Bill Commission", "Other Income"], expense: ["Rent", "Food", "Transport", "Utility", "Other Expense"] },
             userPermissions: { canDelete: false, canAdjust: false, canLoans: false, canCapital: false, canCategories: false, canReports: true, canExport: true, canBackup: false },
             users: { admin: "0000", user: "1111" },
@@ -167,7 +171,7 @@ var worker_default = {
               }));
             }
           } catch (billError) {
-            console.error("bill_payments table မရှိ (သို့) အမှား:", billError.message);
+            console.error("bill_payments table error:", billError.message);
           }
           const pnlRes = await env.DB.prepare("SELECT * FROM AppPnl").all();
           if (pnlRes.results) state.pnl = pnlRes.results.map((p) => ({ id: p.id, ts: p.ts, type: p.type, category: p.category, source: p.source, amount: p.amount, note: p.note }));
@@ -182,18 +186,25 @@ var worker_default = {
           const logsRes = await env.DB.prepare("SELECT * FROM AppLogs").all();
           if (logsRes.results) state.logs = logsRes.results.map((l) => ({ id: l.id, ts: l.ts, user: l.user, action: l.action, details: l.details }));
 
-          // Load customers from D1 and attach to state
+          // Load customers from D1 — match columns: id, name, phone, visits, last_visit, created_at
           try {
-            const custRes = await env.DB.prepare("SELECT id, name, phone, visits, last_visit, created_at FROM customers ORDER BY last_visit DESC NULLS LAST, name ASC").all();
-            if (custRes.results) {
+            const custRes = await env.DB.prepare(
+              "SELECT id, name, phone, visits, last_visit, created_at FROM customers ORDER BY (last_visit IS NULL), last_visit DESC, name ASC"
+            ).all();
+            if (custRes.results && custRes.results.length > 0) {
               state.customers = custRes.results.map((c) => ({
-                id: c.id, name: c.name, phone: c.phone || "",
-                visits: c.visits || 0, lastVisit: c.last_visit || null,
+                id: c.id,
+                name: c.name,
+                phone: c.phone || "",
+                visits: c.visits || 0,
+                lastVisit: c.last_visit || null,
                 createdAt: c.created_at || null
               }));
-            } else { state.customers = []; }
+            } else {
+              state.customers = [];
+            }
           } catch (custError) {
-            console.error("customers table မရှိ (သို့) အမှား:", custError.message);
+            console.error("customers table error:", custError.message);
             state.customers = [];
           }
 
@@ -201,7 +212,7 @@ var worker_default = {
         }
         if (request.method === "POST") {
           const state = await request.json();
-          // Strip customers — they are stored in D1 `customers` table separately
+          // Strip customers — stored in D1 `customers` table separately
           if (state.customers) delete state.customers;
 
           await env.DB.batch([
@@ -215,7 +226,7 @@ var worker_default = {
             env.DB.prepare("DELETE FROM AppAdjustments"),
             env.DB.prepare("DELETE FROM AppLogs")
           ]);
-          try { await env.DB.prepare("DELETE FROM bill_payments").run(); } catch (e) { console.error("bill_payments ဖျက်လို့မရ (Table မရှိ):", e.message); }
+          try { await env.DB.prepare("DELETE FROM bill_payments").run(); } catch (e) { console.error("bill_payments delete error:", e.message); }
 
           const settingsKeys = ["categories", "userPermissions", "users", "language"];
           const sStmts = settingsKeys.map((k) => env.DB.prepare("INSERT INTO AppSettings (key, value) VALUES (?, ?)").bind(k, JSON.stringify(state[k])));
@@ -244,7 +255,7 @@ var worker_default = {
                 b.bill_amount || 0, b.service_fee || 0, b.note || ""
               ));
               await env.DB.batch(billStmts);
-            } catch (e) { console.error("bill_payments တွင် သိမ်းလို့မရ:", e.message); }
+            } catch (e) { console.error("bill_payments insert error:", e.message); }
           }
           if (state.pnl && state.pnl.length > 0) {
             const pStmts = state.pnl.map((p) => env.DB.prepare("INSERT INTO AppPnl (id, ts, type, category, source, amount, note) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(p.id, p.ts, p.type, p.category, p.source, p.amount, p.note));
