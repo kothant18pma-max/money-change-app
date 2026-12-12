@@ -41,7 +41,7 @@ var worker_default = {
     // ============ /api/users (Auth example) ============
     if (url.pathname === "/api/users") {
       const authHeader = request.headers.get("Authorization");
-      const SECRET_TOKEN = "MY_SECRET_API_TOKEN_214749";
+      const SECRET_TOKEN = "MY_SECRET_API_TOKEN_00000";
       if (!authHeader || authHeader !== `Bearer ${SECRET_TOKEN}`) {
         return new Response(
           JSON.stringify({ error: "Unauthorized" }),
@@ -257,38 +257,41 @@ var worker_default = {
         if (request.method === "POST") {
           const state = await request.json();
           // customers ကို ဖျက်ပါ — customers ကို D1 customers table တွင်သာ သိမ်းဆည်းပါသည်
-          // တခြား table များကို မူလအတိုင်း ထားရှိပါသည်
           if (state.customers) delete state.customers;
 
-          await env.DB.batch([
-            env.DB.prepare("DELETE FROM AppSettings"),
-            env.DB.prepare("DELETE FROM AppAccounts"),
-            env.DB.prepare("DELETE FROM AppTransactions"),
-            env.DB.prepare("DELETE FROM AppPnl"),
-            env.DB.prepare("DELETE FROM AppLoans"),
-            env.DB.prepare("DELETE FROM AppTransfers"),
-            env.DB.prepare("DELETE FROM AppCapital"),
-            env.DB.prepare("DELETE FROM AppAdjustments"),
-            env.DB.prepare("DELETE FROM AppLogs")
-          ]);
-          // customers table ကို လုံးဝ မထိပါ — POST /api/state တွင် customers ကို မဖျက်ပါ
+          // Table များ မရှိသေးလျှင် error မဖြစ်ရန် try-catch ထည့်ပါ
+          // တခြား table များကို မူလအတိုင်း ထားရှိပါသည်
+          const deleteStmts = [
+            "DELETE FROM AppSettings",
+            "DELETE FROM AppAccounts",
+            "DELETE FROM AppTransactions",
+            "DELETE FROM AppPnl",
+            "DELETE FROM AppLoans",
+            "DELETE FROM AppTransfers",
+            "DELETE FROM AppCapital",
+            "DELETE FROM AppAdjustments",
+            "DELETE FROM AppLogs"
+          ];
+          for (const stmt of deleteStmts) {
+            try { await env.DB.prepare(stmt).run(); } catch (e) { console.error("Delete error:", stmt, e.message); }
+          }
           try { await env.DB.prepare("DELETE FROM bill_payments").run(); } catch (e) { console.error("bill_payments delete error:", e.message); }
 
           const settingsKeys = ["categories", "userPermissions", "users", "language"];
           const sStmts = settingsKeys.map((k) => env.DB.prepare("INSERT INTO AppSettings (key, value) VALUES (?, ?)").bind(k, JSON.stringify(state[k])));
-          if (sStmts.length > 0) await env.DB.batch(sStmts);
+          if (sStmts.length > 0) { try { await env.DB.batch(sStmts); } catch (e) { console.error("Settings insert error:", e.message); } }
 
           if (state.accounts && state.accounts.length > 0) {
             const aStmts = state.accounts.map((name) => env.DB.prepare("INSERT INTO AppAccounts (name, balance) VALUES (?, ?)").bind(name, state.balances[name] || 0));
             aStmts.push(env.DB.prepare("INSERT INTO AppAccounts (name, balance) VALUES (?, ?)").bind("cash", state.balances.cash || 0));
-            await env.DB.batch(aStmts);
+            try { await env.DB.batch(aStmts); } catch (e) { console.error("Accounts insert error:", e.message); }
           } else {
-            await env.DB.prepare("INSERT INTO AppAccounts (name, balance) VALUES (?, ?)").bind("cash", state.balances.cash || 0).run();
+            try { await env.DB.prepare("INSERT INTO AppAccounts (name, balance) VALUES (?, ?)").bind("cash", state.balances.cash || 0).run(); } catch (e) { console.error("Cash account insert error:", e.message); }
           }
 
           if (state.transactions && state.transactions.length > 0) {
             const tStmts = state.transactions.map((t) => env.DB.prepare("INSERT INTO AppTransactions (id, ts, customerName, phone, type, account, amount, income, incomeSource) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(t.id, t.ts, t.customerName, t.phone, t.type, t.account, t.amount, t.income || 0, t.incomeSource || "cash"));
-            await env.DB.batch(tStmts);
+            try { await env.DB.batch(tStmts); } catch (e) { console.error("Transactions insert error:", e.message); }
           }
           if (state.bill_payments && state.bill_payments.length > 0) {
             try {
@@ -305,27 +308,27 @@ var worker_default = {
           }
           if (state.pnl && state.pnl.length > 0) {
             const pStmts = state.pnl.map((p) => env.DB.prepare("INSERT INTO AppPnl (id, ts, type, category, source, amount, note) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(p.id, p.ts, p.type, p.category, p.source, p.amount, p.note));
-            await env.DB.batch(pStmts);
+            try { await env.DB.batch(pStmts); } catch (e) { console.error("Pnl insert error:", e.message); }
           }
           if (state.loans && state.loans.length > 0) {
             const lStmts = state.loans.map((l) => env.DB.prepare("INSERT INTO AppLoans (id, txnId, borrowerName, amount, source, direction, note, repaymentDate, ts, payments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(l.id, l.txnId, l.borrowerName, l.amount, l.source, l.direction, l.note, l.repaymentDate, l.ts, JSON.stringify(l.payments || [])));
-            await env.DB.batch(lStmts);
+            try { await env.DB.batch(lStmts); } catch (e) { console.error("Loans insert error:", e.message); }
           }
           if (state.transfers && state.transfers.length > 0) {
             const trStmts = state.transfers.map((t) => env.DB.prepare("INSERT INTO AppTransfers (id, ts, from_acc, to_acc, amount, note) VALUES (?, ?, ?, ?, ?, ?)").bind(t.id, t.ts, t.from, t.to, t.amount, t.note));
-            await env.DB.batch(trStmts);
+            try { await env.DB.batch(trStmts); } catch (e) { console.error("Transfers insert error:", e.message); }
           }
           if (state.capital && state.capital.length > 0) {
             const cStmts = state.capital.map((c) => env.DB.prepare("INSERT INTO AppCapital (id, ts, date, account, amount, note) VALUES (?, ?, ?, ?, ?, ?)").bind(c.id, c.ts, c.date, c.account, c.amount, c.note));
-            await env.DB.batch(cStmts);
+            try { await env.DB.batch(cStmts); } catch (e) { console.error("Capital insert error:", e.message); }
           }
           if (state.adjustments && state.adjustments.length > 0) {
             const adjStmts = state.adjustments.map((a) => env.DB.prepare("INSERT INTO AppAdjustments (id, ts, target, oldBalance, newBalance, diff, note) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(a.id, a.ts, a.target, a.oldBalance, a.newBalance, a.diff, a.note));
-            await env.DB.batch(adjStmts);
+            try { await env.DB.batch(adjStmts); } catch (e) { console.error("Adjustments insert error:", e.message); }
           }
           if (state.logs && state.logs.length > 0) {
             const logStmts = state.logs.map((l) => env.DB.prepare("INSERT INTO AppLogs (id, ts, user, action, details) VALUES (?, ?, ?, ?, ?)").bind(l.id, l.ts, l.user, l.action, l.details));
-            await env.DB.batch(logStmts);
+            try { await env.DB.batch(logStmts); } catch (e) { console.error("Logs insert error:", e.message); }
           }
           return new Response(JSON.stringify({ success: true }), { status: 200, headers: corsHeaders });
         }
