@@ -1038,6 +1038,8 @@ async function loadState() {
       const saved = await response.text();
       if (saved) {
         const p = JSON.parse(saved);
+        // Don't merge customers from state blob — they come from D1
+        if (p.customers) delete p.customers;
         state = {...state, ...p};
         if (typeof state.balances.cash !== 'number') state.balances.cash = 0;
         state.accounts.forEach(a => { if (typeof state.balances[a] !== 'number') state.balances[a] = 0; });
@@ -1067,15 +1069,96 @@ async function loadState() {
         state.currentType = null;
         if (state.loans) state.loans.forEach(l => { if (!l.txnId) l.txnId = `LN-OLD-${l.id.slice(-6)}`; if (!l.payments) l.payments = []; });
       }
+      // Load customers from D1
+      await loadCustomersFromD1();
       setConnStatus('online');
     } else setConnStatus('offline');
   } catch (e) { console.error('Load state error:', e); setConnStatus('offline'); }
 }
 
+// ============ D1 CUSTOMER API ============
+async function loadCustomersFromD1() {
+  try {
+    console.log('Loading customers from D1...');
+    const res = await fetch('/api/customers');
+    console.log('Load customers status:', res.status);
+    if (res.ok) {
+      const data = await res.json();
+      console.log('Load customers data:', data);
+      if (data.success && data.customers) {
+        state.customers = data.customers.map(c => ({
+          id: c.id, name: c.name, phone: c.phone || '',
+          visits: c.visits || 0,
+          lastVisit: c.last_visit || c.lastVisit || null,
+          createdAt: c.created_at || c.createdAt || null
+        }));
+        console.log('Loaded customers count:', state.customers.length);
+      }
+    } else {
+      console.error('Failed to load customers - HTTP', res.status);
+    }
+  } catch (e) { console.error('Load customers from D1 error:', e); }
+}
+
+async function saveCustomerToD1(name, phone, manual = false) {
+  try {
+    console.log('Saving customer to D1:', { name, phone, manual });
+    const res = await fetch('/api/customers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, phone, manual, visits: manual ? 0 : 1, last_visit: manual ? null : Date.now() })
+    });
+    console.log('D1 response status:', res.status);
+    const data = await res.json();
+    console.log('D1 response data:', data);
+    if (data.success && data.customer) {
+      const c = data.customer;
+      const existing = state.customers.find(x => x.id === c.id);
+      if (existing) {
+        existing.visits = c.visits;
+        existing.lastVisit = c.last_visit;
+        if (phone) existing.phone = c.phone;
+      } else {
+        state.customers.push({
+          id: c.id, name: c.name, phone: c.phone || '',
+          visits: c.visits || 0,
+          lastVisit: c.last_visit || null,
+          createdAt: c.created_at || null
+        });
+      }
+      renderCustomerList();
+      renderCustomerDatalist();
+      return data;
+    }
+    // Show error to user
+    console.error('D1 save failed:', data.error);
+    showToast('CUSTOMER SAVE FAILED: ' + (data.error || 'Unknown error'));
+    return data;
+  } catch (e) {
+    console.error('Save customer to D1 error:', e);
+    showToast('CUSTOMER SAVE ERROR: ' + e.message);
+    return { success: false, error: e.message };
+  }
+}
+
+async function deleteCustomerFromD1(id) {
+  try {
+    const res = await fetch('/api/customers/' + encodeURIComponent(id), { method: 'DELETE' });
+    const data = await res.json();
+    return data.success;
+  } catch (e) {
+    console.error('Delete customer from D1 error:', e);
+    return false;
+  }
+}
+
 async function saveState() {
   setConnStatus('syncing');
   try {
-    await fetch('/api/state', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(state) });
+    // Strip customers — they are stored in D1 separately via /api/customers
+    const stateToSave = { ...state };
+    delete stateToSave.customers;
+    await fetch('/api/state', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(stateToSave) });
     setConnStatus('online');
   } catch (e) { console.error('Save state error:', e); setConnStatus('offline'); showToast('SAVE FAILED - NETWORK ERROR'); }
 }
@@ -1098,42 +1181,43 @@ function getLoanTotalPaid(loan) { return (loan.payments || []).reduce((sum, p) =
 function getLoanRemaining(loan) { return loan.amount - getLoanTotalPaid(loan); }
 function getLoanStatus(loan) { const rem = getLoanRemaining(loan); const totalPaid = getLoanTotalPaid(loan); if (totalPaid <= 0) return 'pending'; if (rem > 0) return 'partial'; if (rem === 0) return 'settled'; if (rem < 0) return 'overpaid'; return 'pending'; }
 
-// ============ CUSTOMER REGISTRY ============
-function saveCustomer(name, phone) {
+// ============ CUSTOMER REGISTRY (D1) ============
+async function saveCustomer(name, phone) {
   if (!name) return;
   const n = name.trim(); if (!n) return;
   const p = (phone || '').trim();
-  let existing = state.customers.find(c => c.name.toLowerCase() === n.toLowerCase());
-  if (existing) {
-    existing.visits = (existing.visits || 0) + 1;
-    existing.lastVisit = Date.now();
-    if (p) existing.phone = p;
-  } else {
-    state.customers.push({ id: 'cust_' + Date.now() + Math.floor(Math.random()*1000), name: n, phone: p, visits: 1, lastVisit: Date.now(), createdAt: Date.now() });
+  const data = await saveCustomerToD1(n, p, false);
+  if (data && data.success) {
     addLog('ADD_CUSTOMER', `Auto-saved customer: ${n}${p ? ' (' + p + ')' : ''}`);
   }
-  saveState(); renderCustomerList(); renderCustomerDatalist();
 }
 
-function addCustomerManual(e) {
+async function addCustomerManual(e) {
   e.preventDefault();
   const name = document.getElementById('newCustomerName').value.trim();
   const phone = document.getElementById('newCustomerPhone').value.trim();
   if (!name) { showToast('NAME REQUIRED'); return; }
-  if (state.customers.find(c => c.name.toLowerCase() === name.toLowerCase())) { showToast('CUSTOMER ALREADY EXISTS'); return; }
-  state.customers.push({ id: 'cust_' + Date.now() + Math.floor(Math.random()*1000), name, phone, visits: 0, lastVisit: null, createdAt: Date.now() });
-  addLog('ADD_CUSTOMER_MANUAL', `Added customer: ${name}${phone ? ' (' + phone + ')' : ''}`);
-  saveState(); renderCustomerList(); renderCustomerDatalist();
-  document.getElementById('newCustomerName').value = ''; document.getElementById('newCustomerPhone').value = '';
-  showToast('CUSTOMER ADDED'); playNotificationSound();
+  const data = await saveCustomerToD1(name, phone, true);
+  if (data && data.success) {
+    addLog('ADD_CUSTOMER_MANUAL', `Added customer: ${name}${phone ? ' (' + phone + ')' : ''}`);
+    document.getElementById('newCustomerName').value = ''; document.getElementById('newCustomerPhone').value = '';
+    showToast('CUSTOMER ADDED'); playNotificationSound();
+  } else {
+    showToast(data && data.error ? data.error : 'FAILED TO ADD CUSTOMER');
+  }
 }
 
-function deleteCustomer(id) {
+async function deleteCustomer(id) {
   const c = state.customers.find(x => x.id === id); if (!c) return;
-  showModal('WARNING: DELETE CUSTOMER · ဖောက်သည် ဖျက်ရန်', `'<strong>${escapeHtml(c.name)}</strong>' ကို မှတ်တမ်းမှ ဖျက်လိုက်ပါမည်။ ယခင် Transaction များသည် မပြောင်းလဲပါ။`, [{k: 'Name', v: c.name}, {k: 'Phone', v: c.phone || '-'}, {k: 'Visits', v: c.visits || 0}], true, () => {
-    state.customers = state.customers.filter(x => x.id !== id);
-    addLog('DEL_CUSTOMER', `Deleted customer: ${c.name}`);
-    saveState(); renderCustomerList(); renderCustomerDatalist(); showToast('CUSTOMER DELETED');
+  showModal('WARNING: DELETE CUSTOMER · ဖောက်သည် ဖျက်ရန်', `'<strong>${escapeHtml(c.name)}</strong>' ကို မှတ်တမ်းမှ ဖျက်လိုက်ပါမည်။ ယခင် Transaction များသည် မပြောင်းလဲပါ။`, [{k: 'Name', v: c.name}, {k: 'Phone', v: c.phone || '-'}, {k: 'Visits', v: c.visits || 0}], true, async () => {
+    const ok = await deleteCustomerFromD1(id);
+    if (ok) {
+      state.customers = state.customers.filter(x => x.id !== id);
+      addLog('DEL_CUSTOMER', `Deleted customer: ${c.name}`);
+      renderCustomerList(); renderCustomerDatalist(); showToast('CUSTOMER DELETED');
+    } else {
+      showToast('FAILED TO DELETE CUSTOMER');
+    }
   }, 'DELETE');
 }
 
@@ -1397,9 +1481,9 @@ function exportData(format) {
   showToast('EXPORTED');
 }
 function downloadBackup() { const blob = new Blob([JSON.stringify(state, null, 2)], {type: 'application/json'}); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `Backup_${new Date().toISOString().split('T')[0]}.json`; a.click(); }
-function restoreBackup(e) { const f = e.target.files[0]; if(!f) return; const r = new FileReader(); r.onload = ev => { try { state = JSON.parse(ev.target.result); if (!state.customers) state.customers = []; saveState(); renderAll(); applyLanguage(); showToast('RESTORED'); } catch(e){ showToast('INVALID FILE'); } }; r.readAsText(f); }
+function restoreBackup(e) { const f = e.target.files[0]; if(!f) return; const r = new FileReader(); r.onload = ev => { try { state = JSON.parse(ev.target.result); if (!state.customers) state.customers = []; saveState(); loadCustomersFromD1(); renderAll(); applyLanguage(); showToast('RESTORED'); } catch(e){ showToast('INVALID FILE'); } }; r.readAsText(f); }
 
-document.getElementById('txForm').onsubmit = e => { e.preventDefault();
+document.getElementById('txForm').onsubmit = async e => { e.preventDefault();
   if (!state.currentType) { showToast('SELECT TYPE FIRST · အမျိုးအစား ရွေးပါ'); return; }
   const c = document.getElementById('customerName').value.trim(), p = document.getElementById('phone').value.trim(), a = parseFloat(document.getElementById('amount').value), i = parseFloat(document.getElementById('income').value)||0;
   const ac = document.getElementById('txAccount').value, incSrc = document.getElementById('incomeSource').value;
@@ -1409,7 +1493,7 @@ document.getElementById('txForm').onsubmit = e => { e.preventDefault();
   const tx = {id:'tx_'+Date.now(),ts:Date.now(),customerName:c,phone:p,type:state.currentType,account:ac,amount:a,income:i,incomeSource:incSrc};
   state.transactions.push(tx);
   if (i > 0) { state.balances[incSrc] += i; state.pnl.push({ id: 'pnl_tx_' + tx.id, ts: tx.ts, type: 'income', category: 'Commission', source: incSrc, amount: i, note: `Income from ${c}` }); }
-  saveCustomer(c, p);
+  await saveCustomer(c, p);
   addLog('ADD_TX', `${state.currentType === 'in' ? 'Cash In' : 'Cash Out'} ${fmt(a)} for ${c}. Income: ${fmt(i)}`);
   renderAll(); playNotificationSound();
   const details = [ {k: 'Type', v: state.currentType === 'in' ? 'CASH IN' : 'CASH OUT'}, {k: 'Customer', v: c}, {k: 'Amount', v: fmt(a) + ' MMK'}, {k: 'Account', v: ac}, {k: 'Income', v: fmt(i) + ' MMK (' + incSrc + ')'} ];
@@ -1430,7 +1514,7 @@ document.getElementById('transferForm').onsubmit = e => { e.preventDefault();
   document.getElementById('transferAmount').value=''; document.getElementById('transferNote').value=''; updateTransferBalances();
 };
 
-document.getElementById('billForm').onsubmit = e => { e.preventDefault();
+document.getElementById('billForm').onsubmit = async e => { e.preventDefault();
   const bill_type = document.getElementById('billType').value; const bill_name = document.getElementById('billName').value.trim(); const bill_id = document.getElementById('billId').value.trim(); const bill_phone = document.getElementById('billPhone').value.trim(); const bill_amount = parseFloat(document.getElementById('billAmount').value); const service_fee = parseFloat(document.getElementById('billFee').value) || 0; const from_account = document.getElementById('billDeductAccount').value; const note = document.getElementById('billNote').value.trim(); const service_fee_account = 'cash';
   if (!bill_amount || bill_amount <= 0) { showToast('CHECK BILL AMOUNT'); return; }
   if ((state.balances[from_account] || 0) < bill_amount) { showToast('INSUFFICIENT BALANCE IN DEDUCT ACCOUNT'); return; }
@@ -1438,7 +1522,7 @@ document.getElementById('billForm').onsubmit = e => { e.preventDefault();
   const bill = { id: 'bill_' + Date.now(), created_at: Date.now(), bill_type, bill_name, bill_id, bill_phone, bill_amount, service_fee, from_account, service_fee_account, note };
   state.bill_payments.push(bill);
   if (service_fee > 0) state.pnl.push({ id: 'pnl_bill_' + bill.id, ts: bill.created_at, type: 'income', category: 'Bill Commission', source: service_fee_account, amount: service_fee, note: `Bill fee - ${bill_type}${bill_name ? ' (' + bill_name + ')' : ''}` });
-  if (bill_name) saveCustomer(bill_name, bill_phone);
+  if (bill_name) await saveCustomer(bill_name, bill_phone);
   addLog('BILL_PAY', `Paid ${bill_type} ${fmt(bill_amount)} via ${from_account}. Cash received: ${fmt(bill_amount + service_fee)}`);
   renderAll(); playNotificationSound();
   const details = [ {k: 'Bill Type', v: bill_type}, {k: 'Bill Amount', v: fmt(bill_amount) + ' MMK'}, {k: 'Service Fee', v: fmt(service_fee) + ' MMK'}, {k: 'Paid From', v: from_account}, {k: 'Received in Cash', v: fmt(bill_amount + service_fee) + ' MMK'} ];
